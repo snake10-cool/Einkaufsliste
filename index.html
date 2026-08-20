@@ -1,0 +1,472 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+<title>Einkaufsliste</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #EDE4D3; overscroll-behavior: none; overflow-x: hidden; width: 100%; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  @keyframes pulseRing {
+    0% { box-shadow: 0 0 0 0 rgba(196,67,43,0.5); }
+    70% { box-shadow: 0 0 0 8px rgba(196,67,43,0); }
+    100% { box-shadow: 0 0 0 0 rgba(196,67,43,0); }
+  }
+  @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+  .spin { display:inline-block; animation: spin 0.8s linear infinite; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script src="https://unpkg.com/tesseract.js@5/dist/tesseract.min.js"></script>
+
+<script type="text/babel">
+const { useState, useEffect, useRef } = React;
+
+const CATEGORIES = [
+  { key: "obst", label: "Obst & Gemüse", color: "#5B8C51" },
+  { key: "milch", label: "Milch & Käse", color: "#4A6FA5" },
+  { key: "brot", label: "Brot & Backwaren", color: "#B8804A" },
+  { key: "fleisch", label: "Fleisch & Fisch", color: "#B5473F" },
+  { key: "sonstiges", label: "Sonstiges", color: "#8A7A9B" },
+];
+
+const STORES = ["Billa", "Spar", "Hofer", "Lidl", "Penny", "dm", "Sonstiges"];
+
+function guessCategory(name) {
+  const n = name.toLowerCase();
+  const map = {
+    obst: ["apfel", "banane", "tomate", "gurke", "salat", "zwiebel", "kartoffel", "paprika", "zitrone", "beere", "gemüse", "obst", "karotte", "möhre"],
+    milch: ["milch", "käse", "joghurt", "butter", "sahne", "quark", "ei", "eier"],
+    brot: ["brot", "brötchen", "toast", "mehl", "croissant", "kuchen"],
+    fleisch: ["fleisch", "hähnchen", "huhn", "wurst", "schinken", "fisch", "lachs", "hack"],
+  };
+  for (const [cat, words] of Object.entries(map)) {
+    if (words.some((w) => n.includes(w))) return cat;
+  }
+  return "sonstiges";
+}
+
+function loadLocal(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch (e) {
+    return fallback;
+  }
+}
+
+function saveLocal(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+function App() {
+  const [items, setItems] = useState(() => loadLocal("einkaufsliste:items", []));
+  const [input, setInput] = useState("");
+  const [error, setError] = useState(null);
+  const [notice, setNotice] = useState(null);
+  const [listening, setListening] = useState(false);
+  const [voiceSupported, setVoiceSupported] = useState(true);
+  const [scanning, setScanning] = useState(false);
+  const [scanReview, setScanReview] = useState(null); // { store, total, items: [{id,name,price,onSale,include}] }
+
+  const priceData = loadLocal("einkaufsliste:preise", { stores: {}, lastStore: "Sonstiges" });
+  const [storePrices, setStorePrices] = useState(priceData.stores || {});
+  const [currentStore, setCurrentStore] = useState(priceData.lastStore || "Sonstiges");
+
+  const [editingId, setEditingId] = useState(null);
+  const [editValue, setEditValue] = useState("");
+  const [editOnSale, setEditOnSale] = useState(false);
+
+  const inputRef = useRef(null);
+  const recognitionRef = useRef(null);
+  const fileInputRef = useRef(null);
+  const receiptInputRef = useRef(null);
+
+  useEffect(() => {
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) { setVoiceSupported(false); return; }
+    const recognition = new SpeechRecognition();
+    recognition.lang = "de-DE";
+    recognition.continuous = false;
+    recognition.interimResults = false;
+    recognition.maxAlternatives = 1;
+    recognition.onresult = (event) => {
+      const transcript = event.results[0][0].transcript.trim();
+      if (transcript) {
+        const parts = transcript.split(/,| und /gi).map((p) => p.trim()).filter(Boolean);
+        addItems(parts);
+      }
+    };
+    recognition.onerror = (event) => {
+      setListening(false);
+      if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+        setError("Mikrofonzugriff wurde nicht erlaubt.");
+      } else if (event.error === "no-speech") {
+        setError("Ich habe nichts verstanden. Nochmal versuchen?");
+      } else {
+        setError("Spracherkennung hat nicht geklappt.");
+      }
+    };
+    recognition.onend = () => setListening(false);
+    recognitionRef.current = recognition;
+  }, [items]);
+
+  const toggleListening = () => {
+    if (!recognitionRef.current) return;
+    if (listening) { recognitionRef.current.stop(); setListening(false); return; }
+    setError(null);
+    try { recognitionRef.current.start(); setListening(true); } catch (e) { setListening(false); }
+  };
+
+  const persist = (next) => {
+    setItems(next);
+    if (!saveLocal("einkaufsliste:items", next)) setError("Speichern fehlgeschlagen");
+    else setError(null);
+  };
+
+  const addItems = (names) => {
+    const newOnes = names.filter(Boolean).map((name) => ({
+      id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6) + Math.random().toString(36).slice(2, 4),
+      name: name.charAt(0).toUpperCase() + name.slice(1),
+      done: false,
+      category: guessCategory(name),
+    }));
+    if (newOnes.length === 0) return;
+    persist([...newOnes, ...items]);
+  };
+
+  const addItem = () => {
+    const name = input.trim();
+    if (!name) return;
+    addItems([name]);
+    setInput("");
+    inputRef.current && inputRef.current.focus();
+  };
+
+  const toggleItem = (id) => persist(items.map((it) => (it.id === id ? { ...it, done: !it.done } : it)));
+  const removeItem = (id) => persist(items.filter((it) => it.id !== id));
+  const clearDone = () => persist(items.filter((it) => !it.done));
+
+  const openCount = items.filter((i) => !i.done).length;
+
+  const exportList = () => {
+    const payload = { app: "einkaufsliste", exportedAt: new Date().toISOString(), items };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const date = new Date().toISOString().slice(0, 10);
+    a.href = url;
+    a.download = `einkaufsliste-${date}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    setNotice("Liste exportiert.");
+    setTimeout(() => setNotice(null), 2500);
+  };
+
+  const triggerImport = () => fileInputRef.current && fileInputRef.current.click();
+
+  const handleImportFile = async (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const text = await file.text();
+      let importedNames = [];
+      if (file.name.toLowerCase().endsWith(".json")) {
+        const data = JSON.parse(text);
+        const arr = Array.isArray(data) ? data : data.items;
+        if (!Array.isArray(arr)) throw new Error("Ungültiges Format");
+        importedNames = arr.map((it) => (typeof it === "string" ? it : it.name)).filter(Boolean);
+      } else {
+        importedNames = text.split(/\r?\n/).map((l) => l.replace(/^[-*•]\s*/, "").trim()).filter(Boolean);
+      }
+      if (importedNames.length === 0) { setError("In der Datei standen keine Artikel."); return; }
+      const existingNames = new Set(items.map((it) => it.name.toLowerCase()));
+      const toAdd = importedNames.filter((n) => !existingNames.has(n.toLowerCase()));
+      addItems(toAdd);
+      setNotice(`${toAdd.length} Artikel importiert${toAdd.length < importedNames.length ? ` (${importedNames.length - toAdd.length} Duplikate übersprungen)` : ""}.`);
+      setTimeout(() => setNotice(null), 3000);
+    } catch (err) {
+      setError("Datei konnte nicht gelesen werden. Ist es eine gültige Liste?");
+    }
+  };
+
+  const persistPrices = (nextStores, nextStore) => {
+    setStorePrices(nextStores);
+    setCurrentStore(nextStore);
+    saveLocal("einkaufsliste:preise", { stores: nextStores, lastStore: nextStore });
+  };
+
+  const changeStore = (store) => persistPrices(storePrices, store);
+
+  const triggerScan = () => receiptInputRef.current && receiptInputRef.current.click();
+
+  // Erkennt Artikelzeilen mit Preis am Ende, z. B. "Milch 1,5% 1L   1,49"
+  const parseReceiptText = (text) => {
+    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const priceRegex = /(\d{1,3}[.,]\d{2})\s*(?:€|EUR)?\s*[A-Za-z*]{0,2}\s*$/;
+    const skipWords = /summe|gesamt|total|zwischensumme|bar\b|karte|rückgeld|mwst|steuer|pfand gesamt|betrag/i;
+    const saleWords = /aktion|rabatt|angebot|reduziert|%/i;
+
+    let storeFound = null;
+    const lowerText = text.toLowerCase();
+    for (const s of STORES) {
+      if (s !== "Sonstiges" && lowerText.includes(s.toLowerCase())) { storeFound = s; break; }
+    }
+
+    const items = [];
+    lines.forEach((line) => {
+      const m = line.match(priceRegex);
+      if (!m) return;
+      const price = parseFloat(m[1].replace(",", "."));
+      if (isNaN(price) || price <= 0 || price > 500) return;
+      let name = line.slice(0, m.index).trim().replace(/^\d+\s*[xX]\s*/, "").replace(/[*#]+$/, "").trim();
+      if (name.length < 2 || skipWords.test(name)) return;
+      items.push({ name, price, onSale: saleWords.test(line) });
+    });
+
+    let total = null;
+    const totalLine = lines.find((l) => /summe|gesamt|total/i.test(l) && priceRegex.test(l));
+    if (totalLine) {
+      const tm = totalLine.match(priceRegex);
+      if (tm) total = parseFloat(tm[1].replace(",", "."));
+    }
+    return { store: storeFound, items, total };
+  };
+
+  const handleScanReceipt = async (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if (!file) return;
+    setScanning(true);
+    setError(null);
+    try {
+      const { data } = await Tesseract.recognize(file, "deu");
+      const parsed = parseReceiptText(data.text || "");
+      if (parsed.items.length === 0) throw new Error("Keine Artikel erkannt. Foto vielleicht unscharf, schräg oder schlecht beleuchtet?");
+      setScanReview({
+        store: parsed.store || currentStore,
+        total: parsed.total,
+        items: parsed.items.map((it, i) => ({
+          id: "r" + i,
+          name: it.name,
+          price: String(it.price).replace(".", ","),
+          onSale: it.onSale,
+          include: true,
+        })),
+      });
+    } catch (err) {
+      setError(err.message || "Bon konnte nicht ausgelesen werden.");
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const updateReviewItem = (id, field, value) => {
+    setScanReview((r) => ({ ...r, items: r.items.map((it) => (it.id === id ? { ...it, [field]: value } : it)) }));
+  };
+
+  const removeReviewItem = (id) => {
+    setScanReview((r) => ({ ...r, items: r.items.filter((it) => it.id !== id) }));
+  };
+
+  const confirmScanReview = () => {
+    const toApply = scanReview.items.filter((it) => it.include && it.name.trim());
+    const nextStores = { ...storePrices };
+    const storeEntry = { ...(nextStores[scanReview.store] || {}) };
+    toApply.forEach((it) => {
+      const num = parseFloat(String(it.price).replace(",", "."));
+      if (!isNaN(num) && num > 0) {
+        storeEntry[it.name.trim().toLowerCase()] = { price: num, onSale: !!it.onSale };
+      }
+    });
+    nextStores[scanReview.store] = storeEntry;
+    persistPrices(nextStores, scanReview.store);
+    setNotice(`${toApply.length} Preise aus ${scanReview.store} gespeichert.`);
+    setTimeout(() => setNotice(null), 3500);
+    setScanReview(null);
+  };
+
+  const findPrice = (name) => {
+    const n = name.trim().toLowerCase();
+    const inStore = storePrices[currentStore] || {};
+    if (inStore[n] !== undefined) return inStore[n];
+    const match = Object.keys(inStore).find((key) => key.includes(n) || n.includes(key));
+    return match ? inStore[match] : undefined;
+  };
+
+  const formatEuro = (val) => val.toFixed(2).replace(".", ",") + " €";
+
+  const startEditPrice = (it) => {
+    const existing = findPrice(it.name);
+    setEditingId(it.id);
+    setEditValue(existing ? String(existing.price).replace(".", ",") : "");
+    setEditOnSale(existing ? !!existing.onSale : false);
+  };
+  const cancelEditPrice = () => { setEditingId(null); setEditValue(""); setEditOnSale(false); };
+  const saveEditPrice = (it) => {
+    const num = parseFloat(editValue.replace(",", "."));
+    const nextStores = { ...storePrices };
+    const storeEntry = { ...(nextStores[currentStore] || {}) };
+    const key = it.name.trim().toLowerCase();
+    if (!isNaN(num) && num >= 0) storeEntry[key] = { price: num, onSale: editOnSale };
+    else delete storeEntry[key];
+    nextStores[currentStore] = storeEntry;
+    persistPrices(nextStores, currentStore);
+    cancelEditPrice();
+  };
+
+  const openItems = items.filter((i) => !i.done);
+  const estimatedKnown = openItems.filter((i) => findPrice(i.name) !== undefined);
+  const estimatedTotal = estimatedKnown.reduce((sum, i) => sum + findPrice(i.name).price, 0);
+
+  const grouped = CATEGORIES.map((cat) => ({ ...cat, items: items.filter((i) => i.category === cat.key) })).filter((g) => g.items.length > 0);
+
+  return (
+    <div style={{ minHeight: "100vh", background: "#EDE4D3", backgroundImage: "radial-gradient(#00000008 1px, transparent 1px)", backgroundSize: "14px 14px", display: "flex", justifyContent: "center", padding: "32px 12px", fontFamily: "'Segoe UI', system-ui, sans-serif", boxSizing: "border-box" }}>
+      <div style={{ width: "100%", maxWidth: 480, background: "#FBF8F1", borderRadius: 4, boxShadow: "0 12px 30px -8px rgba(43,38,32,0.35), 0 2px 0 #D8CBAE", position: "relative", overflow: "hidden", border: "1px solid #DDD1B6" }}>
+        <div style={{ position: "absolute", top: -10, left: "50%", transform: "translateX(-50%) rotate(-2deg)", width: 110, height: 34, background: "repeating-linear-gradient(45deg, #C4432B, #C4432B 6px, #D45943 6px, #D45943 12px)", opacity: 0.85, borderRadius: 2 }} />
+
+        <div style={{ padding: "36px 28px 16px", borderBottom: "1px dashed #C9BB9C" }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", rowGap: 8, gap: 10 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <span style={{ fontSize: 24 }}>🧺</span>
+              <h1 style={{ margin: 0, fontSize: 28, fontWeight: 800, letterSpacing: "-0.02em", color: "#2B2620", transform: "rotate(-0.6deg)" }}>Einkaufsliste</h1>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap", justifyContent: "flex-end" }}>
+              <select value={currentStore} onChange={(e) => changeStore(e.target.value)} title="Laden auswählen"
+                style={{ fontSize: 12, padding: "5px 6px", borderRadius: 3, border: "1px solid #D3C6A6", background: "#FFFDF8", color: "#6B5F4E", maxWidth: 78 }}>
+                {STORES.map((s) => <option key={s} value={s}>{s}</option>)}
+              </select>
+              <input ref={receiptInputRef} type="file" accept="image/*" capture="environment" onChange={handleScanReceipt} style={{ display: "none" }} />
+              <button onClick={triggerScan} disabled={scanning} title="Bon scannen"
+                style={{ width: 32, height: 32, borderRadius: 3, border: "1px solid #D3C6A6", background: "#FFFDF8", color: "#6B5F4E", cursor: scanning ? "default" : "pointer" }}>
+                {scanning ? <span className="spin">⏳</span> : "📷"}
+              </button>
+              <input ref={fileInputRef} type="file" accept=".json,.txt,text/plain,application/json" onChange={handleImportFile} style={{ display: "none" }} />
+              <button onClick={triggerImport} title="Liste importieren" style={{ width: 32, height: 32, borderRadius: 3, border: "1px solid #D3C6A6", background: "#FFFDF8", color: "#6B5F4E", cursor: "pointer" }}>⬆️</button>
+              <button onClick={exportList} disabled={items.length === 0} title="Liste exportieren"
+                style={{ width: 32, height: 32, borderRadius: 3, border: "1px solid #D3C6A6", background: "#FFFDF8", color: items.length === 0 ? "#D3C6A6" : "#6B5F4E", cursor: items.length === 0 ? "default" : "pointer" }}>⬇️</button>
+            </div>
+          </div>
+          <div style={{ marginTop: 6, fontSize: 13, color: "#8A7A63" }}>
+            {openCount === 0 ? "Alles besorgt 🎉" : `${openCount} offen · ${items.length - openCount} erledigt`}
+          </div>
+          {openCount > 0 && estimatedKnown.length > 0 && (
+            <div style={{ marginTop: 4, fontSize: 13, color: "#4A7856", fontWeight: 600 }}>
+              ≈ {formatEuro(estimatedTotal)} <span style={{ fontWeight: 400 }}>bei {currentStore}</span>
+              {estimatedKnown.length < openItems.length && <span style={{ color: "#A99A80", fontWeight: 400 }}> ({openItems.length - estimatedKnown.length} ohne bekannten Preis)</span>}
+            </div>
+          )}
+          {scanning && <div style={{ marginTop: 4, fontSize: 12, color: "#8A7A63" }}>Bon wird gelesen...</div>}
+          {notice && <div style={{ marginTop: 6, fontSize: 12, color: "#4A7856" }}>{notice}</div>}
+        </div>
+
+        <div style={{ padding: "18px 28px 10px", display: "flex", gap: 8 }}>
+          <input ref={inputRef} value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={(e) => e.key === "Enter" && addItem()}
+            placeholder="z. B. Tomaten, Milch, Brot..." style={{ flex: 1, padding: "10px 12px", borderRadius: 3, border: "1px solid #D3C6A6", background: "#FFFDF8", fontSize: 15, color: "#2B2620", outline: "none" }} />
+          {voiceSupported && (
+            <button onClick={toggleListening} title="Per Sprache hinzufügen"
+              style={{ width: 42, borderRadius: 3, border: "none", background: listening ? "#C4432B" : "#8A7A9B", color: "#fff", cursor: "pointer", position: "relative" }}>
+              {listening ? "🔇" : "🎤"}
+              {listening && <span style={{ position: "absolute", inset: 0, borderRadius: 3, animation: "pulseRing 1.4s ease-out infinite" }} />}
+            </button>
+          )}
+          <button onClick={addItem} title="Hinzufügen" style={{ width: 42, borderRadius: 3, border: "none", background: "#4A7856", color: "#fff", fontSize: 20, cursor: "pointer" }}>＋</button>
+        </div>
+
+        {!voiceSupported && <div style={{ padding: "0 28px 8px", fontSize: 12, color: "#A99A80" }}>Spracherkennung wird von diesem Gerät leider nicht unterstützt.</div>}
+        {listening && <div style={{ padding: "0 28px 8px", fontSize: 12.5, color: "#C4432B" }}>Ich höre zu... sag z. B. "Milch und Eier und Brot"</div>}
+
+        <div style={{ padding: "8px 20px 20px", minHeight: 120 }}>
+          {items.length === 0 && <div style={{ textAlign: "center", color: "#A99A80", padding: "28px 8px", fontSize: 14 }}>Der Zettel ist noch leer. Trag oben ein, was fehlt.</div>}
+
+          {grouped.map((group) => (
+            <div key={group.key} style={{ marginBottom: 14 }}>
+              <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.06em", textTransform: "uppercase", color: group.color, padding: "6px 8px 4px" }}>{group.label}</div>
+              {group.items.map((it) => (
+                <div key={it.id} style={{ display: "flex", alignItems: "center", gap: 10, padding: "9px 8px", borderBottom: "1px solid #EFE7D4" }}>
+                  <button onClick={() => toggleItem(it.id)} style={{ width: 20, height: 20, borderRadius: "50%", border: `2px solid ${it.done ? "#4A7856" : "#C9BB9C"}`, background: it.done ? "#4A7856" : "transparent", flexShrink: 0, cursor: "pointer" }} />
+                  <span style={{ flex: 1, fontSize: 15, color: it.done ? "#B4A98F" : "#2B2620", textDecoration: it.done ? "line-through" : "none", textDecorationColor: "#C4432B", textDecorationThickness: "2px" }}>{it.name}</span>
+
+                  {editingId === it.id ? (
+                    <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                      <input autoFocus value={editValue} onChange={(e) => setEditValue(e.target.value)}
+                        onKeyDown={(e) => { if (e.key === "Enter") saveEditPrice(it); if (e.key === "Escape") cancelEditPrice(); }}
+                        placeholder="0,00" inputMode="decimal" style={{ width: 56, fontSize: 13, padding: "3px 6px", borderRadius: 3, border: "1px solid #D3C6A6", background: "#FFFDF8" }} />
+                      <button onClick={() => setEditOnSale((v) => !v)} title="Im Angebot" style={{ border: "none", borderRadius: 3, width: 24, height: 24, background: editOnSale ? "#C4432B" : "#EFE7D4", color: editOnSale ? "#fff" : "#A99A80", cursor: "pointer" }}>🏷️</button>
+                      <button onClick={() => saveEditPrice(it)} title="Speichern" style={{ border: "none", borderRadius: 3, width: 24, height: 24, background: "#4A7856", color: "#fff", cursor: "pointer" }}>✓</button>
+                    </div>
+                  ) : (
+                    <button onClick={() => startEditPrice(it)} title="Preis eintragen oder ändern" style={{ display: "flex", alignItems: "center", gap: 4, border: "none", background: "transparent", cursor: "pointer", padding: "2px 4px", flexShrink: 0 }}>
+                      {findPrice(it.name) !== undefined ? (
+                        <>
+                          {findPrice(it.name).onSale && <span style={{ fontSize: 11 }}>🏷️</span>}
+                          <span style={{ fontSize: 12.5, color: findPrice(it.name).onSale ? "#C4432B" : "#A99A80", fontWeight: findPrice(it.name).onSale ? 700 : 400 }}>{formatEuro(findPrice(it.name).price)}</span>
+                        </>
+                      ) : <span style={{ fontSize: 12, color: "#C9BB9C", borderBottom: "1px dashed #C9BB9C" }}>Preis?</span>}
+                    </button>
+                  )}
+
+                  <button onClick={() => removeItem(it.id)} title="Löschen" style={{ border: "none", background: "transparent", color: "#C4B49A", cursor: "pointer", padding: 4, fontSize: 15 }}>✕</button>
+                </div>
+              ))}
+            </div>
+          ))}
+
+          {items.some((i) => i.done) && (
+            <button onClick={clearDone} style={{ marginTop: 8, display: "flex", alignItems: "center", gap: 6, border: "none", background: "transparent", color: "#A99A80", fontSize: 13, cursor: "pointer", padding: "6px 8px" }}>🗑️ Erledigte entfernen</button>
+          )}
+          {error && <div style={{ marginTop: 10, fontSize: 12, color: "#C4432B" }}>{error}</div>}
+        </div>
+      </div>
+
+      {scanReview && (
+        <div style={{ position: "fixed", inset: 0, background: "rgba(43,38,32,0.55)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16, zIndex: 50 }}>
+          <div style={{ background: "#FBF8F1", borderRadius: 6, padding: 20, maxWidth: 420, width: "100%", maxHeight: "85vh", display: "flex", flexDirection: "column" }}>
+            <h2 style={{ margin: "0 0 4px", fontSize: 17, color: "#2B2620" }}>Erkannte Artikel</h2>
+            <p style={{ margin: "0 0 10px", fontSize: 12.5, color: "#8A7A63" }}>
+              Laden: <b>{scanReview.store}</b>. Bitte prüfen – Texterkennung liest sich manchmal vertippt. Häkchen weg = wird nicht übernommen.
+            </p>
+            <div style={{ overflowY: "auto", flex: 1, marginBottom: 12 }}>
+              {scanReview.items.length === 0 && <div style={{ fontSize: 13, color: "#A99A80", padding: "10px 0" }}>Keine Artikel mehr in der Liste.</div>}
+              {scanReview.items.map((it) => (
+                <div key={it.id} style={{ display: "flex", alignItems: "center", gap: 6, padding: "6px 0", borderBottom: "1px solid #EFE7D4" }}>
+                  <input type="checkbox" checked={it.include} onChange={(e) => updateReviewItem(it.id, "include", e.target.checked)} style={{ flexShrink: 0 }} />
+                  <input value={it.name} onChange={(e) => updateReviewItem(it.id, "name", e.target.value)}
+                    style={{ flex: 1, minWidth: 0, fontSize: 13, padding: "5px 6px", borderRadius: 3, border: "1px solid #D3C6A6", background: "#FFFDF8" }} />
+                  <input value={it.price} onChange={(e) => updateReviewItem(it.id, "price", e.target.value)}
+                    style={{ width: 52, fontSize: 13, padding: "5px 6px", borderRadius: 3, border: "1px solid #D3C6A6", background: "#FFFDF8" }} />
+                  <button onClick={() => updateReviewItem(it.id, "onSale", !it.onSale)} title="Im Angebot"
+                    style={{ border: "none", borderRadius: 3, width: 26, height: 26, background: it.onSale ? "#C4432B" : "#EFE7D4", color: it.onSale ? "#fff" : "#A99A80", flexShrink: 0, cursor: "pointer" }}>🏷️</button>
+                  <button onClick={() => removeReviewItem(it.id)} title="Entfernen" style={{ border: "none", background: "transparent", color: "#C4B49A", cursor: "pointer", flexShrink: 0, fontSize: 15 }}>✕</button>
+                </div>
+              ))}
+            </div>
+            <div style={{ display: "flex", gap: 8 }}>
+              <button onClick={() => setScanReview(null)} style={{ flex: 1, padding: "10px", borderRadius: 3, border: "1px solid #D3C6A6", background: "#FFFDF8", color: "#6B5F4E", fontSize: 14, cursor: "pointer" }}>Abbrechen</button>
+              <button onClick={confirmScanReview} style={{ flex: 1, padding: "10px", borderRadius: 3, border: "none", background: "#4A7856", color: "#fff", fontSize: 14, cursor: "pointer" }}>Übernehmen</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
